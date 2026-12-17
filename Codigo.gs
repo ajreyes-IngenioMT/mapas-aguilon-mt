@@ -75,7 +75,7 @@ var CREDITO_APP = 'Desarrollado por Armando Reyes';
 
 /* Sello del código. Si la aplicación no lo muestra en el pie, la versión
    publicada está desactualizada y hay que volver a implementar. */
-var VERSION_APP = 'v37';            // sirve para saber si el script quedo viejo
+var VERSION_APP = 'v38';            // sirve para saber si el script quedo viejo
 var FECHA_APP = '2026-12-17';       // lo unico que se ensena en el pie
 var MINUTOS_SESION = 120;
 var MINUTOS_CACHE_TABLERO = 10;
@@ -131,7 +131,10 @@ function apiMetodos_() {
     getEstadoMaestro: getEstadoMaestro,
     adminGuardarGeometria: adminGuardarGeometria,
     adminSellarMaestro: adminSellarMaestro,
-    enviarSoporte: enviarSoporte
+    enviarSoporte: enviarSoporte,
+    /* calibraciones (v36-v38) */
+    getCatalogoCalibracion: getCatalogoCalibracion,
+    guardarCalibracionAguilon: guardarCalibracionAguilon
   };
 }
 
@@ -2760,10 +2763,22 @@ function instalarCalibraciones_() {
 
 /* El limite del ingenio: una boquilla que se aparte mas de esto del
    promedio se cambia, y un volumen que se aparte mas de esto del objetivo
-   esta fuera de rango. Las guias de extension usan 10%; aqui se usa 5%
-   porque asi lo pidio el departamento. */
-var TOLERANCIA_PCT = 5;
-var TOLERANCIA_EXCELENTE_PCT = 2;
+   esta fuera de rango. Las guias de extension usan 10%; aqui 5%, que fue
+   lo que pidio el departamento.
+ *
+ * Nombre aparte a proposito: en Config ya existe TOLERANCIA_PCT y es otra
+ * cosa —el margen para dar un lote por aplicado completo—. Compartir el
+ * nombre haria creer que cambiando una se cambian las dos.
+ *
+ * Se leen de Config para poder ajustarlas sin tocar codigo. */
+function tolCalib_() {
+  var t = aNumero_(getConfig_().TOL_CALIBRACION_PCT);
+  return t > 0 ? t : 5;
+}
+function tolCalibExcelente_() {
+  var t = aNumero_(getConfig_().TOL_CALIBRACION_EXCELENTE_PCT);
+  return t > 0 ? t : 2;
+}
 
 /** Numero o 0. Nunca NaN, que es lo que se cuela en las hojas y nadie ve. */
 function num_(x) {
@@ -2802,8 +2817,8 @@ function lecturasDeBoquillas_(b) {
 /** El veredicto, por el % de variacion del volumen. */
 function estadoPorVariacion_(pct) {
   var a = Math.abs(num_(pct));
-  if (a <= TOLERANCIA_EXCELENTE_PCT) return 'CALIBRADO EXCELENTEMENTE';
-  if (a <= TOLERANCIA_PCT) return 'CALIBRADO SATISFACTORIAMENTE';
+  if (a <= tolCalibExcelente_()) return 'CALIBRADO EXCELENTEMENTE';
+  if (a <= tolCalib_()) return 'CALIBRADO SATISFACTORIAMENTE';
   return 'FUERA DE RANGO';
 }
 
@@ -2837,9 +2852,10 @@ function calcularAguilon_(d) {
   /* Las que se apartan mas de la tolerancia del promedio. Es la pregunta
      que el estado general no contesta: el volumen puede dar bien y haber
      dos boquillas gastadas compensando a otras dos tapadas. */
+  var tol = tolCalib_();
   r.boquillasFuera = lec.filter(function (x) {
     return r.promBoquillas > 0 &&
-           Math.abs(x.valor - r.promBoquillas) / r.promBoquillas * 100 > TOLERANCIA_PCT;
+           Math.abs(x.valor - r.promBoquillas) / r.promBoquillas * 100 > tol;
   }).map(function (x) { return 'B' + x.n; });
 
   /* --- volumen --- */
@@ -2879,6 +2895,166 @@ function calcularPCPM_(d) {
     ? estadoPorVariacion_(r.pctVariacion)
     : 'SIN VOLUMEN OBJETIVO';
   return r;
+}
+
+/* ==========================================================================
+ *  GUARDAR UNA CALIBRACION DE AGUILON
+ * ========================================================================== */
+
+/**
+ * Guarda una calibracion de aguilon (polea o electroelectronico).
+ *
+ * El ID lo genera la PANTALLA, no el servidor. Esto importa: el caporal
+ * calibra en la finca sin señal, la calibracion se queda en la cola del
+ * telefono y sube cuando hay red. Si la cola reintenta —porque la primera
+ * vez no se supo si llego— con el ID del servidor entrarian dos filas de
+ * la misma calibracion. Con el ID de la pantalla, el segundo intento
+ * encuentra que ya esta y no hace nada.
+ */
+function guardarCalibracionAguilon(payload) {
+  payload = payload || {};
+  var sesion = exigirPermiso_(payload.token, 'CALIB_AGUILON');
+
+  var id = String(payload.id || '').trim();
+  if (!id) throw new Error('La calibración llegó sin identificador.');
+
+  /* Obligatorios de verdad: sin estos el calculo no significa nada. */
+  var faltan = [];
+  if (!String(payload.lote || '').trim()) faltan.push('Lote');
+  if (!String(payload.tipoAguilon || '').trim()) faltan.push('Tipo de aguilón');
+  if (num_(payload.anchoLabor) <= 0) faltan.push('Ancho de labor');
+  if (num_(payload.largoCalibracion) <= 0) faltan.push('Largo de calibración');
+  if (faltan.length) {
+    throw new Error('Falta completar: ' + faltan.join(', ') + '.');
+  }
+
+  var h = hoja_(HOJA_CAL_AGUI);
+  if (yaExisteCalibracion_(h, id)) {
+    /* No es un error: es la cola reintentando algo que si llego. */
+    return { ok: true, id: id, repetida: true };
+  }
+
+  /* La zona sale del lote, no de lo que mande la pantalla, y se comprueba
+     contra la sesion: un caporal de la zona 5 no registra en la 4. */
+  var info = infoDeLote_(String(payload.lote).trim());
+  exigirZona_(payload.token, info.zona);
+
+  var calc = calcularAguilon_(payload);
+  var hoy = payload.fecha || Utilities.formatDate(new Date(),
+              Session.getScriptTimeZone(), 'dd/MM/yyyy');
+  var cal = datosFecha_(hoy);
+
+  var v = {};
+  CAB_CAL_AGUILON.forEach(function (c) { v[c] = ''; });
+
+  v.ID = id;
+  v.FECHA = hoy;
+  v.CATORCENA = cal.catorcena;
+  v.USUARIO = sesion.nombre || sesion.usuario;
+  v.ZONA = info.zona;
+  v.FINCA = info.finca;
+  v.LOTE = String(payload.lote).trim();
+  v.DESC_LOTE = info.desc;
+  v.AREA_LOTE = info.area;
+  v.DIST_SURCO = payload.distSurco || '';
+  v.LABOR = payload.labor || '';
+  v.TIPO_DESCARGA = payload.tipoDescarga || '';
+  v.CAPORAL = payload.caporal || '';
+  v.TRACTORISTA = payload.tractorista || '';
+  v.VOL_ASPERJADORA = payload.volAsperjadora || '';
+  v.RPM = payload.rpm || '';
+  v.MARCHA = payload.marcha || '';
+  v.TIPO_BOQUILLA = payload.tipoBoquilla || '';
+  v.TIPO_AGUILON = payload.tipoAguilon;
+
+  v.ID_TRACTOR = payload.idTractor || '';
+  v.ID_AGUILON = payload.idAguilon || '';
+  v.LARGO_CALIBRACION = num_(payload.largoCalibracion);
+  v.T1 = payload.t1 || ''; v.T2 = payload.t2 || '';
+  v.T3 = payload.t3 || ''; v.T4 = payload.t4 || '';
+  v.PROM_TIEMPO = calc.promTiempo;
+  v.VEL_APLICACION = calc.velAplicacion;
+  v.PRESION_MANOMETRICA = payload.presionManometrica || '';
+  v.DIST_BOQUILLAS = payload.distBoquillas || '';
+  v.ALTURA_BOQUILLAS = payload.alturaBoquillas || '';
+  v.ANCHO_LABOR = num_(payload.anchoLabor);
+  v.AREA_CALIBRACION = calc.areaCalibracion;
+  v.NUM_BOQUILLAS = num_(payload.numBoquillas);
+
+  for (var i = 0; i < 30; i++) {
+    var b = payload.boquillas && payload.boquillas[i];
+    v['B' + (i + 1)] = (b === 0 || b) ? b : '';
+  }
+  v.BOQUILLAS_EVALUADAS = calc.boquillasEvaluadas;
+  v.PROM_BOQUILLAS = calc.promBoquillas;
+  v.BOQUILLAS_FUERA = calc.boquillasFuera.join(', ');
+  v.DESCARGA_REAL = calc.descargaReal;
+  v.VOLUMEN_APLICACION = num_(payload.volumenAplicacion) || '';
+  v.VOLUMEN_REAL = calc.volumenReal;
+  v.PCT_VARIACION = calc.pctVariacion;
+  v.ESTADO = calc.estado;
+
+  /* Solo el electroelectronico trae estos; en polea quedan vacios. */
+  v.INGRESO_PROG_CALIB = payload.ingresoProgCalib || '';
+  v.PANTALLA_CALIB = payload.pantallaCalib || '';
+  v.TIEMPO_PANTALLA = payload.tiempoPantalla || '';
+  v.PRESION_SEC_1 = payload.presionSec1 || '';
+  v.PRESION_SEC_2 = payload.presionSec2 || '';
+  v.PRESION_SEC_3 = payload.presionSec3 || '';
+  v.PRESION_SEC_4 = payload.presionSec4 || '';
+  v.DESCARGA_PANTALLA = payload.descargaPantalla || '';
+  v.CONSTANTE_PANTALLA = payload.constantePantalla || '';
+  v.CONSTANTE_NUEVA = num_(payload.constantePantalla) > 0 ? calc.constanteNueva : '';
+
+  v.LAT = payload.lat || '';
+  v.LON = payload.lon || '';
+  v.REGISTRADO = Utilities.formatDate(new Date(),
+                   Session.getScriptTimeZone(), 'dd/MM/yyyy HH:mm:ss');
+
+  var fila = CAB_CAL_AGUILON.map(function (c) { return v[c]; });
+
+  /* El candado es por si dos caporales guardan al mismo tiempo: sin el,
+     los dos leen el mismo getLastRow y uno pisa al otro. */
+  var lock = LockService.getScriptLock();
+  try {
+    lock.waitLock(30000);
+    if (yaExisteCalibracion_(h, id)) return { ok: true, id: id, repetida: true };
+    h.getRange(h.getLastRow() + 1, 1, 1, fila.length).setValues([fila]);
+  } finally {
+    try { lock.releaseLock(); } catch (e) {}
+  }
+
+  return { ok: true, id: id, calculado: calc };
+}
+
+/** ¿Ya entro esta calibracion? Se mira solo la columna del ID. */
+function yaExisteCalibracion_(h, id) {
+  if (h.getLastRow() < 2) return false;
+  var ids = h.getRange(2, 1, h.getLastRow() - 1, 1).getDisplayValues();
+  for (var i = 0; i < ids.length; i++) {
+    if (String(ids[i][0]).trim() === id) return true;
+  }
+  return false;
+}
+
+/**
+ * Zona, finca, descripcion y area de un lote.
+ *
+ * Se apoya en getCatalogoLotes_, que ya sabe en que columna esta cada cosa.
+ * Repetir aqui esas posiciones fue mi primer intento y las puse mal: el
+ * area quedo leyendo la columna de otra cosa. Un solo lector, un solo
+ * lugar donde equivocarse.
+ */
+function infoDeLote_(lote) {
+  var buscado = String(lote).trim().toUpperCase();
+  var todos = getCatalogoLotes_(null);
+  for (var i = 0; i < todos.length; i++) {
+    if (todos[i].lote.toUpperCase() === buscado) {
+      return { zona: todos[i].zona, finca: todos[i].finca,
+               desc: todos[i].desc, area: todos[i].area };
+    }
+  }
+  return { zona: '', finca: '', desc: '', area: '' };
 }
 
 function bloqueCatalogo_(hoja, col, cabeceras, filas) {
