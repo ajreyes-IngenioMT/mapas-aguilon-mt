@@ -19,6 +19,30 @@ var HOJA_BDTOS     = 'BDTOS_MAPAS';
 var HOJA_DETALLE   = 'BDTOS_DETALLE';
 var HOJA_RECURSOS  = 'Recursos';
 
+/* ---- hojas que entran con las calibraciones (v36) ----
+ *
+ * Los usuarios salen de Catalogos y pasan a su propia hoja. No es capricho:
+ * el bloque de usuarios vive en R:V y el calendario arranca en X, así que
+ * solo hay una columna libre entre los dos. Los permisos piden seis
+ * columnas más y no caben. Aparte, tener las claves en su propia hoja deja
+ * protegerla sin proteger todo el catálogo.
+ *
+ * Los catálogos de equipos y personas van en formato largo —una fila por
+ * cosa, con su familia y su tipo en columnas— en vez de un bloque por cada
+ * uno. Con bloques harían falta nueve y la hoja llegaría a la columna BZ;
+ * así son dos tablas que se pegan de corrido desde AppSheet y se filtran
+ * en la hoja como cualquier lista. */
+var HOJA_USUARIOS  = 'Usuarios';
+/* Tres hojas y no una con bloques: cada catalogo tiene distinto ancho, y
+   pegar 300 tractores dentro de un bloque que empieza en la columna I es
+   pedir que se desalinee. Una hoja por catalogo se llena pegando desde la
+   celda A2 y ya. */
+var HOJA_CAT_CALIB_EQ = 'Equipos';
+var HOJA_CAT_CALIB_PE = 'Personas';
+var HOJA_CAT_CALIB_LI = 'Listas';
+var HOJA_CAL_AGUI  = 'CAL_AGUILON';
+var HOJA_CAL_PCPM  = 'CAL_PC_PM';
+
 /* Bloques dentro de la hoja Catalogos */
 var CAT_LOTES_COL = 1,  CAT_LOTES_ANCHO = 12;   // A:L
 var CAT_LAB_COL   = 14, CAT_LAB_ANCHO   = 3;    // N:P
@@ -51,8 +75,8 @@ var CREDITO_APP = 'Desarrollado por Armando Reyes';
 
 /* Sello del código. Si la aplicación no lo muestra en el pie, la versión
    publicada está desactualizada y hay que volver a implementar. */
-var VERSION_APP = 'v35';            // sirve para saber si el script quedo viejo
-var FECHA_APP = '2026-11-26';       // lo unico que se ensena en el pie
+var VERSION_APP = 'v37';            // sirve para saber si el script quedo viejo
+var FECHA_APP = '2026-12-17';       // lo unico que se ensena en el pie
 var MINUTOS_SESION = 120;
 var MINUTOS_CACHE_TABLERO = 10;
 
@@ -270,7 +294,18 @@ function getCatalogoLabores_() {
   return out;
 }
 
+/**
+ * Los usuarios, con sus permisos.
+ *
+ * Se lee la hoja Usuarios si existe; si no, el bloque viejo de Catalogos.
+ * La caída hacia atrás es a propósito: así un libro que todavia no corrio
+ * la instalacion sigue dejando entrar a la gente en vez de cerrarles la
+ * puerta de golpe.
+ */
 function getUsuarios_() {
+  var hu = libro_().getSheetByName(HOJA_USUARIOS);
+  if (hu && hu.getLastRow() >= 2) return usuariosDeHoja_(hu);
+
   var h = hoja_(HOJA_CATALOGOS);
   if (h.getLastRow() < 2) return [];
   var v = h.getRange(2, CAT_USR_COL, h.getLastRow() - 1, CAT_USR_ANCHO).getDisplayValues();
@@ -278,11 +313,183 @@ function getUsuarios_() {
   for (var i = 0; i < v.length; i++) {
     var u = String(v[i][0]).trim();
     if (!u) continue;
+    /* Sin hoja de permisos no hay con que decidir, asi que manda el rol:
+       el de zona ve lo suyo y el ADMIN lo ve todo, como antes de la v36. */
+    var rol = (String(v[i][4]).trim() || 'ZONA').toUpperCase();
     out.push({ usuario: u.toLowerCase(), clave: String(v[i][1]),
                nombre: String(v[i][2]).trim() || u, zona: String(v[i][3]).trim(),
-               rol: (String(v[i][4]).trim() || 'ZONA').toUpperCase() });
+               rol: rol, permisos: permisosPorRol_(rol) });
   }
   return out;
+}
+
+function usuariosDeHoja_(hu) {
+  var v = hu.getRange(2, 1, hu.getLastRow() - 1, CAB_USUARIOS2.length).getDisplayValues();
+  var col = {};
+  CAB_USUARIOS2.forEach(function (c, i) { col[c] = i; });
+  var out = [];
+  for (var i = 0; i < v.length; i++) {
+    var u = String(v[i][col.USUARIO]).trim();
+    if (!u) continue;
+    if (esNo_(v[i][col.ACTIVO])) continue;      // dado de baja: no entra
+    var p = {};
+    PERMISOS.forEach(function (nombre) { p[nombre] = esSi_(v[i][col[nombre]]); });
+    out.push({ usuario: u.toLowerCase(), clave: String(v[i][col.CLAVE]),
+               nombre: String(v[i][col.NOMBRE]).trim() || u,
+               zona: String(v[i][col.ZONA]).trim(),
+               rol: (String(v[i][col.ROL]).trim() || 'ZONA').toUpperCase(),
+               permisos: p });
+  }
+  return out;
+}
+
+/** SI, TRUE, X, 1 y VERDADERO valen que si. Vacio vale que no. */
+function esSi_(x) {
+  var s = String(x == null ? '' : x).trim().toUpperCase();
+  return s === 'SI' || s === 'SÍ' || s === 'TRUE' || s === 'VERDADERO' ||
+         s === 'X' || s === '1';
+}
+
+/** Solo un NO escrito da de baja. Vacio NO da de baja, para que una
+    columna recien creada no deje a todos afuera. */
+function esNo_(x) {
+  var s = String(x == null ? '' : x).trim().toUpperCase();
+  return s === 'NO' || s === 'FALSE' || s === 'FALSO' || s === '0';
+}
+
+/** Lo que puede ver cada rol cuando no hay hoja de permisos. */
+function permisosPorRol_(rol) {
+  var p = {};
+  var todo = veTodoElIngenio_({ rol: rol }) || rol === 'ZONA';
+  PERMISOS.forEach(function (n) { p[n] = todo && n !== 'ADMIN' && n !== 'CATALOGOS'; });
+  p.ADMIN = (rol === 'ADMIN');
+  p.CATALOGOS = (rol === 'ADMIN');
+  return p;
+}
+
+/**
+ * Corta la llamada si el usuario no tiene ese permiso.
+ *
+ * Va en cada metodo del servidor que lo necesite, no solo en la pantalla.
+ * Es la leccion de la v24: el menu escondia lo de otra zona pero el
+ * servidor lo mandaba igual a quien lo pidiera de frente.
+ */
+function exigirPermiso_(token, permiso) {
+  var s = validarSesion_(token);
+  var p = (s && s.permisos) || {};
+  if (p.ADMIN) return s;                       // el administrador pasa
+  if (!p[permiso]) {
+    throw new Error('Su usuario no tiene acceso a esta parte del módulo.');
+  }
+  return s;
+}
+
+/* ==========================================================================
+ *  CATALOGOS DE CALIBRACION
+ *
+ *  Equipos y personas viven en formato largo: una fila por cosa, con su
+ *  familia, su tipo y su zona en columnas. El formulario filtra; la hoja se
+ *  llena pegando de corrido.
+ *
+ *  Todo esto se lee de una sola vez y se guarda en la cache del script,
+ *  porque son datos que cambian cada varias semanas y se piden en cada
+ *  ingreso. Y viaja sellado con una version: el telefono dice la que tiene
+ *  y, si no cambio, el servidor no manda nada. Eso es lo que hace que
+ *  entrar desde la finca con mala señal no cueste.
+ * ========================================================================== */
+
+var CACHE_CATALOGO_MIN = 30;
+
+/** Lee una hoja entera como lista de objetos, saltando filas dadas de baja. */
+function tablaDeHoja_(nombreHoja, cabeceras) {
+  var h = libro_().getSheetByName(nombreHoja);
+  if (!h || h.getLastRow() < 2) return [];
+  var v = h.getRange(2, 1, h.getLastRow() - 1, cabeceras.length).getDisplayValues();
+  var out = [];
+  for (var i = 0; i < v.length; i++) {
+    if (!String(v[i][0]).trim()) continue;
+    if (cabeceras.indexOf('ACTIVO') >= 0 &&
+        esNo_(v[i][cabeceras.indexOf('ACTIVO')])) continue;
+    var o = {};
+    for (var c = 0; c < cabeceras.length; c++) {
+      o[cabeceras[c]] = String(v[i][c] == null ? '' : v[i][c]).trim();
+    }
+    out.push(o);
+  }
+  return out;
+}
+
+/**
+ * Todo lo que el formulario de calibracion necesita para llenarse, en una
+ * sola bajada. Si el que llama ya tiene esta version, se le dice y no se
+ * manda nada.
+ */
+function getCatalogoCalibracion(token, versionQueTengo) {
+  validarSesion_(token);
+  var sello = selloCatalogo_();
+  if (versionQueTengo && String(versionQueTengo) === sello) {
+    return { version: sello, sinCambios: true };
+  }
+
+  var cache = CacheService.getScriptCache();
+  var guardado = cache.get('cat_calib_' + sello);
+  if (guardado) {
+    var d = JSON.parse(guardado);
+    d.version = sello;
+    return d;
+  }
+
+  var datos = {
+    version: sello,
+    equipos:  tablaDeHoja_(HOJA_CAT_CALIB_EQ, CAB_EQUIPOS2),
+    personas: tablaDeHoja_(HOJA_CAT_CALIB_PE, CAB_PERSONAS),
+    listas:   listasAgrupadas_()
+  };
+  try {
+    cache.put('cat_calib_' + sello, JSON.stringify(datos), CACHE_CATALOGO_MIN * 60);
+  } catch (e) { /* mas de 100 KB no entra en cache: se sirve sin guardar */ }
+  return datos;
+}
+
+/** Las listas, agrupadas por nombre: {MARCHA:['1A','2A',...], ...} */
+function listasAgrupadas_() {
+  var filas = tablaDeHoja_(HOJA_CAT_CALIB_LI, CAB_LISTAS);
+  var out = {};
+  for (var i = 0; i < filas.length; i++) {
+    var n = filas[i].LISTA;
+    if (!n) continue;
+    (out[n] = out[n] || []).push(filas[i].VALOR);
+  }
+  return out;
+}
+
+/**
+ * El sello del catalogo: cambia cuando cambia el contenido.
+ *
+ * Se arma con la ultima modificacion del libro y el numero de filas de
+ * cada hoja. No es perfecto —corregir una letra sin agregar filas cambia
+ * la fecha del libro, que es justo lo que queremos— pero es barato y no
+ * obliga a leer las hojas enteras solo para comparar.
+ */
+function selloCatalogo_() {
+  var cache = CacheService.getScriptCache();
+  var hay = cache.get('sello_catalogo');
+  if (hay) return hay;
+
+  var lb = libro_();
+  var partes = [];
+  [HOJA_CAT_CALIB_EQ, HOJA_CAT_CALIB_PE, HOJA_CAT_CALIB_LI].forEach(function (n) {
+    var h = lb.getSheetByName(n);
+    partes.push(h ? h.getLastRow() : 0);
+  });
+  try {
+    partes.push(Math.floor(
+      DriveApp.getFileById(lb.getId()).getLastUpdated().getTime() / 60000));
+  } catch (e) { partes.push('0'); }
+
+  var sello = partes.join('-');
+  cache.put('sello_catalogo', sello, 120);   // dos minutos basta
+  return sello;
 }
 
 /**
@@ -399,7 +606,15 @@ function login(usuario, clave) {
     if (lista[i].usuario === u && lista[i].clave === c) {
       cache.remove(llave);
       var token = Utilities.getUuid();
-      var s = { usuario: lista[i].usuario, nombre: lista[i].nombre, zona: lista[i].zona, rol: lista[i].rol };
+      /* Los permisos viajan dentro de la sesion. Asi exigirPermiso_ no
+         tiene que volver a leer la hoja en cada llamada, que seria una
+         lectura mas por cada cosa que hace el usuario. El precio es que un
+         cambio de permisos entra cuando la persona vuelve a entrar; para
+         sacar a alguien ya, se le pone NO en ACTIVO y se cierra su sesion
+         desde Administracion. */
+      var s = { usuario: lista[i].usuario, nombre: lista[i].nombre,
+                zona: lista[i].zona, rol: lista[i].rol,
+                permisos: lista[i].permisos || permisosPorRol_(lista[i].rol) };
       CacheService.getScriptCache().put('ses_' + token, JSON.stringify(s), MINUTOS_SESION * 60);
       s.ok = true; s.token = token; s.minutos = MINUTOS_SESION;
       return s;
@@ -2174,6 +2389,117 @@ var CAB_DETALLE = ['ID_DETALLE', 'ID_MAPA', 'FECHA_HORA', 'ZAFRA', 'ZONA', 'FINC
   'ID_ARCHIVO', 'URL_ARCHIVO', 'ESTADO'];
 
 var CAB_USUARIOS = ['USUARIO', 'CLAVE', 'NOMBRE', 'ZONA', 'ROL'];
+
+/* La hoja Usuarios: lo de siempre más una columna por pantalla. SI o NO.
+ * Estas columnas no son adorno de la pantalla: el servidor las revisa en
+ * cada llamada. Esconder el botón nunca fue seguridad —ya nos pasó con las
+ * zonas en la v24— así que la misma columna decide las dos cosas. */
+var PERMISOS = ['MAPAS', 'CALIB_AGUILON', 'CALIB_PC_PM', 'AVANCE',
+                'CATALOGOS', 'ADMIN'];
+var CAB_USUARIOS2 = ['USUARIO', 'CLAVE', 'NOMBRE', 'ZONA', 'ROL', 'ACTIVO']
+                    .concat(PERMISOS);
+
+/* Equipos: tractores, aguilones, bombas y tanques en una sola tabla.
+ *   FAMILIA  TRACTOR | AGUILON | BOMBA | TANQUE
+ *   TIPO     ELECTRO | POLEA | PC | PM   (vacío = sirve para todos)
+ * El formulario filtra por familia y tipo, así que agregar una familia
+ * nueva mañana no pide tocar el código ni la hoja. */
+var CAB_EQUIPOS2 = ['CODIGO', 'DESCRIPCION', 'FAMILIA', 'TIPO', 'ZONA', 'ACTIVO'];
+
+/* Personas: caporales, tractoristas, aplicadores y responsables, igual. */
+var CAB_PERSONAS = ['CODIGO', 'NOMBRE', 'PUESTO', 'ZONA', 'ACTIVO'];
+
+/* Listas desplegables, en formato largo para no abrir una columna por cada
+ * una. LISTA es el nombre y VALOR cada opción, en el orden de la hoja. */
+var CAB_LISTAS = ['LISTA', 'VALOR'];
+
+/* ---- las dos hojas de datos ----
+ *
+ * Aplanadas a proposito: una fila por calibracion. En AppSheet el
+ * encabezado y el detalle son tablas aparte porque alla hacia falta; aqui
+ * Armando lee estas hojas de frente y arma tablas dinamicas, y para eso
+ * una fila completa vale mucho mas que dos tablas que hay que cruzar.
+ *
+ * En aguilon la relacion es 1:1, asi que aplanar no repite nada. En PC y
+ * PM es 1:N —varios aplicadores por encabezado— y el encabezado se repite
+ * en cada fila; es el precio, y es el correcto para una hoja de calculo.
+ *
+ * Las columnas del electroelectronico y las del de polea van todas en la
+ * misma hoja; las que no aplican quedan vacias. Separarlas en dos hojas
+ * obligaria a mirar en dos lados para contestar "cuantas calibraciones
+ * van". */
+var CAB_CAL_AGUILON = [
+  'ID', 'FECHA', 'CATORCENA', 'USUARIO', 'ZONA', 'FINCA', 'LOTE',
+  'DESC_LOTE', 'AREA_LOTE', 'DIST_SURCO', 'LABOR', 'TIPO_DESCARGA',
+  'CAPORAL', 'TRACTORISTA', 'VOL_ASPERJADORA', 'RPM', 'MARCHA',
+  'TIPO_BOQUILLA', 'TIPO_AGUILON',
+  'ID_TRACTOR', 'ID_AGUILON',
+  'INGRESO_PROG_CALIB', 'PANTALLA_CALIB',
+  'LARGO_CALIBRACION', 'T1', 'T2', 'T3', 'T4', 'PROM_TIEMPO',
+  'TIEMPO_PANTALLA', 'VEL_APLICACION',
+  'PRESION_MANOMETRICA', 'PRESION_SEC_1', 'PRESION_SEC_2',
+  'PRESION_SEC_3', 'PRESION_SEC_4',
+  'DIST_BOQUILLAS', 'ALTURA_BOQUILLAS', 'ANCHO_LABOR', 'AREA_CALIBRACION',
+  'NUM_BOQUILLAS'
+].concat((function () {
+  var b = [];
+  for (var i = 1; i <= 30; i++) b.push('B' + i);
+  return b;
+})()).concat([
+  'BOQUILLAS_EVALUADAS', 'PROM_BOQUILLAS', 'BOQUILLAS_FUERA',
+  'DESCARGA_REAL', 'DESCARGA_PANTALLA',
+  'VOLUMEN_APLICACION', 'VOLUMEN_REAL', 'PCT_VARIACION', 'ESTADO',
+  'CONSTANTE_PANTALLA', 'CONSTANTE_NUEVA',
+  'LAT', 'LON', 'REGISTRADO'
+]);
+
+var CAB_CAL_PCPM = [
+  'ID', 'ID_DETALLE', 'FECHA', 'CATORCENA', 'USUARIO', 'ZONA', 'FINCA',
+  'LOTE', 'DESC_LOTE', 'AREA_LOTE',
+  'COD_RESPONSABLE', 'NOMBRE_RESPONSABLE', 'ID_TANQUE', 'TIPO_BOQUILLA',
+  'LABOR_APLICACION', 'LABOR',
+  'COD_APLICADOR', 'NOMBRE_APLICADOR', 'COD_BOMBA',
+  'PRESION_AIRE', 'PRESION_MEZCLA', 'PRESION_SALIDA',
+  'TIEMPO_RECORRIDO', 'LARGO_CALIBRACION', 'VEL_APLICACION',
+  'ANCHO_LABOR', 'AREA_CALIBRACION',
+  'VOL_MEZCLA', 'DESCARGA_LMIN', 'VOL_MEZCLA_REAL',
+  'PCT_VARIACION', 'ESTADO',
+  'LAT', 'LON', 'REGISTRADO'
+];
+
+var LISTAS_BASE = [
+  ['DIST_SURCO', '1.40'], ['DIST_SURCO', '1.45'],
+  ['DIST_SURCO', '1.50'], ['DIST_SURCO', '1.75'],
+  ['VOL_ASPERJADORA', '600'], ['VOL_ASPERJADORA', '800'],
+  ['VOL_ASPERJADORA', '2000'],
+  ['TIPO_DESCARGA', 'Cobertura Total'], ['TIPO_DESCARGA', 'Bajantes'],
+  ['TIPO_DESCARGA', 'En Banda'],
+  ['TIPO_AGUILON', 'Electroelectronico'], ['TIPO_AGUILON', 'Polea'],
+  ['LABOR_PCPM', 'PRESIÓN MANUAL'], ['LABOR_PCPM', 'PRESIÓN CONSTANTE'],
+  ['LABOR_PCPM', 'FOQUEO'], ['LABOR_PCPM', 'RONDEO'],
+  ['BOQUILLA_AGUILON', 'DGTJ 60 11004 VS'],
+  ['BOQUILLA_AGUILON', 'DGTJ 609506EVS (50)'],
+  ['BOQUILLA_AGUILON', 'TQ 15006 SS'],
+  ['BOQUILLA_AGUILON', 'DG9505EVS (50)'],
+  ['BOQUILLA_AGUILON', 'XR8002'],
+  ['BOQUILLA_AGUILON', 'XR11006'],
+  ['BOQUILLA_AGUILON', 'XR11004'],
+  ['BOQUILLA_AGUILON', 'TQ 15005 SS'],
+  ['BOQUILLA_AGUILON', 'TQ 15008 SS'],
+  ['BOQUILLA_AGUILON', 'TQ 15009 SS'],
+  ['BOQUILLA_PCPM', 'CONICA JACTO AZUL'],
+  ['BOQUILLA_PCPM', 'TQ 15009 SS'],
+  ['BOQUILLA_PCPM', 'XR 11006'],
+  ['BOQUILLA_PCPM', 'TQ 15006 SS']
+];
+
+/* Las marchas se generan para no escribir 12 filas a mano. */
+(function () {
+  var letras = ['A', 'B', 'C'];
+  for (var i = 0; i < letras.length; i++) {
+    for (var n = 1; n <= 4; n++) LISTAS_BASE.push(['MARCHA', n + letras[i]]);
+  }
+})();
 var CAB_CALENDARIO = ['FECHA', 'CAT', 'DIA', 'MES', 'SEMANA', 'DIA_ZAFRA'];
 var CAB_CATORCENAS = ['CAT', 'FECHA_INICIAL', 'FECHA_FINAL'];
 var CAB_EQUIPOS = ['ZONA', 'CODIGO_TRACTOR', 'CODIGO_AGUILON'];
@@ -2286,6 +2612,9 @@ function instalarActualizacion() {
                 'Escriba los códigos y los nombres.');
   }
 
+  /* ---- 3.bis. Hojas de las calibraciones (v36) ---- */
+  hechos = hechos.concat(instalarCalibraciones_());
+
   /* ---- 4. Bloque de usuarios en Catalogos (R:V) ---- */
   var hc = hoja_(HOJA_CATALOGOS);
   if (!String(hc.getRange(1, CAT_USR_COL).getValue()).trim()) {
@@ -2342,6 +2671,216 @@ function escribirEncabezado_(hoja, cabeceras) {
 
 
 /** Escribe un bloque de catálogo (encabezado + filas) a partir de una columna. */
+/**
+ * Crea las hojas que piden las calibraciones y traslada los usuarios.
+ *
+ * Es seguro correrla de nuevo: cada hoja se crea solo si falta, y los
+ * usuarios se trasladan solo la primera vez. Nunca borra ni pisa lo que ya
+ * haya escrito.
+ */
+function instalarCalibraciones_() {
+  var lb = libro_();
+  var hechos = [];
+
+  function nueva(nombre, cabeceras, filas, anchos) {
+    if (lb.getSheetByName(nombre)) return false;
+    var h = lb.insertSheet(nombre);
+    h.getRange(1, 1, 1, cabeceras.length).setValues([cabeceras])
+      .setFontWeight('bold').setFontColor('#FFFFFF').setBackground('#1F4E33');
+    if (filas && filas.length) {
+      h.getRange(2, 1, filas.length, cabeceras.length).setValues(filas);
+    }
+    h.setFrozenRows(1);
+    for (var i = 0; i < cabeceras.length; i++) {
+      h.setColumnWidth(i + 1, (anchos && anchos[i]) || 140);
+    }
+    return true;
+  }
+
+  /* ---- usuarios con permisos ---- */
+  if (!lb.getSheetByName(HOJA_USUARIOS)) {
+    /* Se traen los que ya existen para que nadie se quede sin entrar. Al
+       migrar se les da el permiso que su rol tenia, no uno nuevo: el
+       cambio de estructura no debe cambiarle el acceso a nadie. */
+    var viejos = [];
+    try { viejos = getUsuarios_(); } catch (e) { viejos = []; }
+    var filas = viejos.map(function (u) {
+      var p = u.permisos || permisosPorRol_(u.rol);
+      var f = [u.usuario, u.clave, u.nombre, u.zona, u.rol, 'SI'];
+      PERMISOS.forEach(function (n) { f.push(p[n] ? 'SI' : 'NO'); });
+      return f;
+    });
+    nueva(HOJA_USUARIOS, CAB_USUARIOS2, filas,
+          [110, 130, 190, 70, 100, 70, 80, 120, 110, 90, 100, 80]);
+    hechos.push('Hoja Usuarios creada con ' + filas.length +
+                ' usuario(s) trasladados y sus permisos. Las claves de ahora ' +
+                'en adelante se leen de aquí, no de Catalogos.');
+  }
+
+  /* ---- catalogos de calibracion ---- */
+  if (nueva(HOJA_CAT_CALIB_EQ, CAB_EQUIPOS2, [], [120, 260, 110, 110, 70, 80])) {
+    hechos.push('Hoja Equipos creada. Una fila por tractor, aguilón, bomba o ' +
+                'tanque. FAMILIA: TRACTOR, AGUILON, BOMBA o TANQUE. ' +
+                'TIPO: ELECTRO, POLEA, PC o PM (vacío = sirve para todos).');
+  }
+  if (nueva(HOJA_CAT_CALIB_PE, CAB_PERSONAS, [], [120, 260, 130, 70, 80])) {
+    hechos.push('Hoja Personas creada. PUESTO: CAPORAL, TRACTORISTA, ' +
+                'APLICADOR o RESPONSABLE.');
+  }
+  if (nueva(HOJA_CAT_CALIB_LI, CAB_LISTAS, LISTAS_BASE, [180, 260])) {
+    hechos.push('Hoja Listas creada con las opciones de los desplegables (' +
+                LISTAS_BASE.length + ' filas). Edítelas ahí y cambian en el módulo.');
+  }
+
+  /* ---- hojas de datos ---- */
+  if (nueva(HOJA_CAL_AGUI, CAB_CAL_AGUILON, [], null)) {
+    hechos.push('Hoja CAL_AGUILON creada: una fila por calibración de aguilón, ' +
+                'con las ' + 30 + ' boquillas en columnas B1 a B30.');
+  }
+  if (nueva(HOJA_CAL_PCPM, CAB_CAL_PCPM, [], null)) {
+    hechos.push('Hoja CAL_PC_PM creada: una fila por aplicador calibrado.');
+  }
+
+  return hechos;
+}
+
+/* ==========================================================================
+ *  CALCULOS DE LAS CALIBRACIONES
+ *
+ *  Esta es la parte que no puede estar mal, asi que vive aqui, en el
+ *  servidor, y es la que manda. La pantalla hace su propia cuenta mientras
+ *  el caporal teclea —para que vea la boquilla mala estando frente al
+ *  equipo— pero al guardar el servidor vuelve a calcular todo desde los
+ *  datos crudos y escribe lo suyo. Si las dos cuentas difieren, gana esta.
+ *
+ *  Las formulas salen del formato que ya usaban en AppSheet; no las
+ *  invente. Lo unico que cambia es que aqui no se confia en numeros que el
+ *  usuario pudo teclear mal, y que se cuida cada division.
+ * ========================================================================== */
+
+/* El limite del ingenio: una boquilla que se aparte mas de esto del
+   promedio se cambia, y un volumen que se aparte mas de esto del objetivo
+   esta fuera de rango. Las guias de extension usan 10%; aqui se usa 5%
+   porque asi lo pidio el departamento. */
+var TOLERANCIA_PCT = 5;
+var TOLERANCIA_EXCELENTE_PCT = 2;
+
+/** Numero o 0. Nunca NaN, que es lo que se cuela en las hojas y nadie ve. */
+function num_(x) {
+  var n = parseFloat(String(x == null ? '' : x).replace(',', '.'));
+  return isFinite(n) ? n : 0;
+}
+
+/** Division que no revienta: si el divisor es 0 devuelve 0. */
+function div_(a, b) {
+  b = num_(b);
+  return b === 0 ? 0 : num_(a) / b;
+}
+
+function red_(x, d) {
+  var f = Math.pow(10, d == null ? 2 : d);
+  return Math.round(num_(x) * f) / f;
+}
+
+/**
+ * Las lecturas de boquillas que de verdad se tomaron.
+ *
+ * Se cuentan las que traen un numero mayor que cero, en vez de creerle al
+ * campo BOQUILLAS EVALUADAS que el usuario teclea. En AppSheet el promedio
+ * se dividia entre ese numero: si alguien medía 8 y escribia 10, el
+ * promedio salia 20% bajo y nadie se enteraba nunca.
+ */
+function lecturasDeBoquillas_(b) {
+  var out = [];
+  for (var i = 0; i < 30; i++) {
+    var v = num_(b && b[i]);
+    if (v > 0) out.push({ n: i + 1, valor: v });
+  }
+  return out;
+}
+
+/** El veredicto, por el % de variacion del volumen. */
+function estadoPorVariacion_(pct) {
+  var a = Math.abs(num_(pct));
+  if (a <= TOLERANCIA_EXCELENTE_PCT) return 'CALIBRADO EXCELENTEMENTE';
+  if (a <= TOLERANCIA_PCT) return 'CALIBRADO SATISFACTORIAMENTE';
+  return 'FUERA DE RANGO';
+}
+
+/**
+ * Todo lo que se calcula de una calibracion de aguilon.
+ *
+ * Sirve para los dos tipos. El de polea promedia cuatro tiempos y el
+ * electroelectronico tres: se promedian los que vengan con valor, asi que
+ * la misma cuenta vale para ambos sin preguntarle el tipo.
+ */
+function calcularAguilon_(d) {
+  var r = {};
+
+  /* --- velocidad, de los tiempos del recorrido --- */
+  var tiempos = [d.t1, d.t2, d.t3, d.t4]
+    .map(num_).filter(function (x) { return x > 0; });
+  r.promTiempo = tiempos.length
+    ? red_(tiempos.reduce(function (a, b) { return a + b; }, 0) / tiempos.length, 2)
+    : 0;
+  /* metros / segundos * 3.6 = km/h */
+  r.velAplicacion = red_(div_(num_(d.largoCalibracion), r.promTiempo) * 3.6, 2);
+
+  r.areaCalibracion = red_(num_(d.largoCalibracion) * num_(d.anchoLabor), 2);
+
+  /* --- boquillas --- */
+  var lec = lecturasDeBoquillas_(d.boquillas);
+  r.boquillasEvaluadas = lec.length;
+  var suma = lec.reduce(function (a, x) { return a + x.valor; }, 0);
+  r.promBoquillas = lec.length ? red_(suma / lec.length, 3) : 0;
+
+  /* Las que se apartan mas de la tolerancia del promedio. Es la pregunta
+     que el estado general no contesta: el volumen puede dar bien y haber
+     dos boquillas gastadas compensando a otras dos tapadas. */
+  r.boquillasFuera = lec.filter(function (x) {
+    return r.promBoquillas > 0 &&
+           Math.abs(x.valor - r.promBoquillas) / r.promBoquillas * 100 > TOLERANCIA_PCT;
+  }).map(function (x) { return 'B' + x.n; });
+
+  /* --- volumen --- */
+  var numBoq = num_(d.numBoquillas) || lec.length;
+  r.descargaReal = red_(r.promBoquillas * numBoq, 3);
+  /* L/ha = descarga total (L/min) * 600 / (ancho m * velocidad km/h) */
+  r.volumenReal = red_(div_(r.promBoquillas * 600 * numBoq,
+                            num_(d.anchoLabor) * r.velAplicacion), 2);
+  r.pctVariacion = num_(d.volumenAplicacion) > 0
+    ? red_(div_(r.volumenReal * 100, num_(d.volumenAplicacion)) - 100, 2)
+    : 0;
+  r.estado = num_(d.volumenAplicacion) > 0
+    ? estadoPorVariacion_(r.pctVariacion)
+    : 'SIN VOLUMEN OBJETIVO';
+
+  /* --- constante del monitor, solo electroelectronico --- */
+  r.constanteNueva = red_(div_(num_(d.descargaPantalla) * num_(d.constantePantalla),
+                               r.descargaReal), 2);
+  return r;
+}
+
+/** Lo que se calcula de una calibracion de bomba, PC o PM. */
+function calcularPCPM_(d) {
+  var r = {};
+  r.velAplicacion = red_(div_(num_(d.largoCalibracion), num_(d.tiempoRecorrido)) * 3.6, 2);
+  r.areaCalibracion = red_(num_(d.largoCalibracion) * num_(d.anchoLabor), 2);
+  /* L/ha = descarga (L/min) * 600 / (velocidad km/h * ancho m) */
+  r.volMezclaReal = red_(div_(600 * num_(d.descargaLmin),
+                              r.velAplicacion * num_(d.anchoLabor)), 2);
+  r.pctVariacion = num_(d.volMezcla) > 0
+    ? red_(div_(r.volMezclaReal * 100, num_(d.volMezcla)) - 100, 2)
+    : 0;
+  /* En AppSheet este venia como fraccion y el del aguilon en puntos. Aqui
+     los dos van en puntos: tener el mismo numero con dos significados en
+     el mismo libro es una trampa para quien arme una tabla dinamica. */
+  r.estado = num_(d.volMezcla) > 0
+    ? estadoPorVariacion_(r.pctVariacion)
+    : 'SIN VOLUMEN OBJETIVO';
+  return r;
+}
+
 function bloqueCatalogo_(hoja, col, cabeceras, filas) {
   hoja.getRange(1, col, 1, cabeceras.length).setValues([cabeceras])
     .setFontWeight('bold').setFontColor('#FFFFFF').setBackground('#1F4E33');
